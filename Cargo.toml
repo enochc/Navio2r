@@ -1,0 +1,18 @@
+[package]
+name = "Navio2r"
+version = "0.1.0"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+slint = { version="1.4.0"}
+crossbeam-channel = { version = "0.5"}
+hive = { path = '../../src/hive', features = ["gui"]}
+#hive = { git = "https://github.com/enochc/hive", branch = "master" }
+log = "0.4.11"
+async-std = "1.9.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+
+[build-dependencies]
+slint-build = "1.4.0"
