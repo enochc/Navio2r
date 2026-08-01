@@ -10,7 +10,7 @@ slint::include_modules!();
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let motors_toml = r#"
-listen = "127.0.0.1:3000"
+listen = "10.43.1.189:3000"
 name = "Serv"
 [Properties]
 m1 = 50.43
