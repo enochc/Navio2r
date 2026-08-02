@@ -42,6 +42,10 @@ all = 0
         streams.push((*m, prop.stream.clone()));
     }
 
+    // No liveness config needed on this side: motor_client is the one that
+    // enables wave_timeout_ms and actively pings, this process answers any
+    // PING it receives unconditionally (see hive's got_message). See
+    // README.md "Configuration" for the full reasoning.
     let cancellation_token = CancellationToken::new();
     let handler = hive_gui.go(true, cancellation_token).await;
 
