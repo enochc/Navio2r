@@ -27,8 +27,10 @@ change propagates automatically, no manual polling.
 ## Hardware
 
 - Raspberry Pi with a [Navio2](https://navio2.hipi.io/) autopilot HAT
-- 4 motors on 30A SimonK ESCs, wired to Navio2 PWM outputs 1-4
-  (`m1`→pwm1, `m2`→pwm2, `m3`→pwm3, `m4`→pwm4). PWM output 0 is unused.
+- 4 motors on 30A SimonK ESCs, wired to Navio2 header pins 1-4. Navio2's PWM
+  *channels* are 0-indexed while the header pin labels are 1-indexed
+  (channel N = pin N+1, see [Emlid's PWM docs](https://docs.emlid.com/navio2/dev/pwm-output/)),
+  so that's PWM channels 0-3: `m1`→pwm0, `m2`→pwm1, `m3`→pwm2, `m4`→pwm3.
 
 ## Safety
 
@@ -94,6 +96,12 @@ PWM tuning constants (`PWM_FREQUENCY_HZ`, `MIN_PULSE_US`, `MAX_PULSE_US`,
 `REFRESH_INTERVAL`) and the motor-to-PWM-channel mapping
 (`MOTOR_CHANNELS`) live as named constants at the top of
 `src/bin/motor_client.rs`.
+
+The GUI sends slider changes with `Handler::set_property_debounced` (see
+`src/hive_gui.rs`, `SEND_DEBOUNCE_MS`, currently 50ms) instead of a plain
+`set_property`, so a drag coalesces down to one network send per 50ms
+(plus one immediate send on the first tick) instead of one per pixel of
+mouse movement.
 
 ## Status / known gaps
 

@@ -9,6 +9,17 @@ pub struct MotorsWindow {}
 
 slint::include_modules!();
 
+// A slider drag can fire `changed` far more often than the network (or a
+// human watching the result) needs, every pixel of mouse movement, easily
+// 60+ times a second. Debouncing the outgoing set_property caps how often
+// that actually hits the wire, first tick still sends immediately for
+// responsiveness, everything else in a drag coalesces down to the value it
+// settles on. See hive's Handler::set_property_debounced, this is the send
+// side of the same leading+trailing pattern Property::backoff already does
+// for local on_next callbacks (property.rs), which by itself doesn't touch
+// outgoing traffic at all.
+const SEND_DEBOUNCE_MS: u64 = 100;
+
 impl MotorsWindow {
     pub fn launch(
         handler: Handler,
@@ -50,7 +61,9 @@ impl MotorsWindow {
         let mut handler_for_task = handler.clone();
         tokio::task::spawn(async move {
             while let Some((name, val)) = rx.recv().await {
-                handler_for_task.set_property(&name, Some(&val.into())).await;
+                handler_for_task
+                    .set_property_debounced(&name, val.into(), SEND_DEBOUNCE_MS)
+                    .await;
             }
         });
 

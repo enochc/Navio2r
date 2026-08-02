@@ -13,8 +13,8 @@ async fn main() -> std::io::Result<()> {
 listen = "10.43.1.189:3000"
 name = "Serv"
 [Properties]
-m1 = 50.43
-m2 = 20
+m1 = 0
+m2 = 0
 m3 = 0
 m4 = 0
 all = 0

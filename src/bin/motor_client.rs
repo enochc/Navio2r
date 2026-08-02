@@ -28,8 +28,14 @@ const MAX_PULSE_US: u64 = 2000;
 // esc_thing.py's busy loop in the Python driver).
 const REFRESH_INTERVAL: Duration = Duration::from_millis(20);
 
-// Confirmed 2026-08-01: motors are wired to Navio2 PWM outputs 1-4.
-const MOTOR_CHANNELS: [(&str, u32); 4] = [("m1", 1), ("m2", 2), ("m3", 3), ("m4", 4)];
+// Motors are wired to Navio2 header pins 1-4. Navio2's PWM channels are
+// 0-indexed (channel N = header pin N+1, confirmed against Emlid's own
+// docs: https://docs.emlid.com/navio2/dev/pwm-output/), so that's PWM
+// channels 0-3, not 1-4. Corrected 2026-08-02 after channel 4 (= pin 5,
+// not one of our motors) failed to export on real hardware and exposed
+// the off-by-one; channels 1-3 had been silently "working" only because
+// they're valid channels, just the wrong ones (pins 2-4's channels).
+const MOTOR_CHANNELS: [(&str, u32); 4] = [("m1", 0), ("m2", 1), ("m3", 2), ("m4", 3)];
 
 // hive's own liveness check (Peer::wave, driven by wave_timeout_ms below)
 // pings the GUI whenever it's heard nothing for that long and declares the
