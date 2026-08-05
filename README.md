@@ -11,16 +11,27 @@ intended replacement once motor bring-up and arming are solid.
 
 Two binaries share this crate:
 
+- **`motor_server`**: runs on the Pi, started at boot by systemd. Holds a
+  listening socket, watches the `m1`-`m4` properties, and drives real PWM
+  output on the Navio2's motor headers.
 - **`Navio2r`** (requires the `gui` feature): runs on a laptop or dev
   machine. A [Slint](https://slint.dev/) window with one slider per motor
-  (`m1`-`m4`, 0-100%). Acts as a TCP server other clients connect to.
-- **`motor_client`**: runs on the Pi. Connects out to the GUI, watches the
-  `m1`-`m4` properties, and drives real PWM output on the Navio2's motor
-  headers.
+  (`m1`-`m4`, 0-100%). Dials the Pi and retries until it answers.
+
+**The Pi listens and the laptop dials, not the other way round.** The Pi is
+the always-on side, so giving it the listening socket means it has no
+connection to lose and nothing to reconnect: a GUI that starts, stops or
+restarts is just a peer arriving and leaving. Only the intermittent side
+needs retry logic, and it only ever needs it for the few seconds the Pi
+takes to boot. This also puts the property snapshot the right way round,
+see "No throttle on connect" under Safety.
+
+The GUI shows a connection light: red with no flight computer attached,
+green while it's connected to `motor_server`.
 
 Both depend on [`hive`](https://github.com/enochc/hive), a reactive
 property-sync library (checked out separately, see `Cargo.toml`'s path
-dependency). Hive keeps the GUI's slider values and `motor_client`'s
+dependency). Hive keeps the GUI's slider values and `motor_server`'s
 internal state in sync over a plain TCP connection: move a slider, the
 change propagates automatically, no manual polling.
 
@@ -37,19 +48,28 @@ change propagates automatically, no manual polling.
 **Test with propellers off until you've verified the failsafe behavior
 described below on your own hardware.**
 
-- **Arming**: `motor_client` arms all 4 PWM channels to a constant idle
+- **Arming**: `motor_server` arms all 4 PWM channels to a constant idle
   pulse (~1000µs, the "0" end of the slider range) immediately on startup,
-  before it even connects to the GUI. SimonK ESCs beep and refuse throttle
-  until they see a valid low pulse, this is what arms them, not a bug. The
-  resting state is always "armed, throttle at zero," never "unpowered" or
-  "undefined."
-- **Disconnect failsafe**: if the connection to the GUI drops, whether the
-  GUI process exits cleanly or the link dies silently, `motor_client`
-  forces every motor back to the idle pulse and holds it there until the
-  connection is confirmed alive again. This is driven by `hive`'s own
-  liveness check (`wave_timeout_ms`, see Configuration below), not
-  something `motor_client` has to detect on its own.
-- **Shutdown**: Ctrl-C on `motor_client` returns all motors to idle before
+  before it binds anything. SimonK ESCs beep and refuse throttle until they
+  see a valid low pulse, this is what arms them, not a bug. The resting
+  state is always "armed, throttle at zero," never "unpowered" or
+  "undefined." Since the service starts at boot, the ESCs are armed and
+  idling from power-on whether or not a GUI ever appears.
+- **No throttle on connect**: a hive server sends its entire property set to
+  each client as it connects. Because the Pi is the server, that snapshot
+  flows Pi to GUI: the sliders adopt the flight computer's actual state on
+  connect. Nothing flows the other way until someone moves a slider, so a Pi
+  reboot or a recovered link can't spin motors up on its own. This is the
+  main reason the connection points this way. With the roles reversed the
+  GUI would push its parked slider positions at a freshly booted Pi, and a
+  GUI left at 40% would mean motors at 40% with no human input anywhere.
+- **Disconnect failsafe**: if the GUI goes away, whether it exits cleanly or
+  the link dies silently, `motor_server` forces every motor back to the idle
+  pulse and holds it there. It also republishes `m1`-`m4` as 0, so the
+  values a reconnecting GUI is handed match the motors' real state rather
+  than the last commanded throttle. Silent-death detection is `hive`'s own
+  liveness check (`wave_timeout_ms`, see Configuration below).
+- **Shutdown**: Ctrl-C on `motor_server` returns all motors to idle before
   the process exits.
 
 ## Building
@@ -60,48 +80,99 @@ cargo build --features gui --bin Navio2r
 
 # On the Pi: actual motor output. Building without the gui feature keeps
 # slint's native rendering backend out of this binary entirely.
-cargo build --bin motor_client
+cargo build --bin motor_server
 ```
 
 ## Running
 
-Start the GUI first (it listens for connections), then point `motor_client`
-at it from the Pi:
+`motor_server` runs on the Pi at boot (see below). On the laptop, the GUI
+takes the flight computer's address as its only argument, defaulting to
+`aladdin.local:3000`:
 
 ```bash
-# laptop
 ./target/debug/Navio2r
-
-# Pi
-./target/debug/motor_client <gui-host>:<gui-port>
 ```
 
-The GUI's listen address is currently set in `src/main.rs`'s inline TOML
-config (`motors_toml`); update it to match your network before building.
+```bash
+./target/debug/Navio2r 192.168.1.42:3000
+```
+
+Order doesn't matter. Start the GUI before the Pi is up and it retries
+every 2s until the Pi answers, then the light goes green. `.local` is used
+rather than an IP because the Pi's DHCP address drifts and its mDNS name
+doesn't; pass an explicit address if mDNS isn't working on your network.
+
+To run `motor_server` by hand instead of via systemd (it defaults to
+`0.0.0.0:3000`):
+
+```bash
+sudo ./target/debug/motor_server
+```
+
+### Autostart on the Pi
+
+`motor_server.service` runs it at boot so the ESCs are armed and idling
+from power-on. Build a release binary on the Pi first, then check the
+unit's `WorkingDirectory` and `ExecStart` match your checkout:
+
+```bash
+cargo build --release --bin motor_server
+```
+
+```bash
+sudo cp ~/hoverrug/Navio2r/motor_server.service /etc/systemd/system/
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now motor_server
+```
+
+```bash
+systemctl status motor_server && journalctl -u motor_server -f
+```
+
+The unit runs as root because `/sys/class/pwm` is root-owned on the Emlid
+image. `Restart=always` is only a backstop for the process actually dying,
+a GUI that's down is just a peer that isn't attached and is not a service
+failure.
+
+Before enabling this, check that `arducopter` isn't also set to start on
+boot (`sudo systemctl status arducopter`), it grabs the sensors over SPI
+and the two can't share the bus.
 
 ## Configuration
 
-`motor_client` sets two `hive` connection options in its config (see
-`src/bin/motor_client.rs`):
-
-- **`wave_timeout_ms`** (currently `800`): if `motor_client` hears nothing
-  at all from the GUI for this long, it pings and waits the same interval
-  again for a reply before declaring the link dead and forcing idle. Lower
-  it for faster failsafe response on a reliable network, raise it if a
-  flaky link causes false disconnects.
-- **`max_message_size_bytes`**: left at `hive`'s 1 MiB default, far more
-  than a throttle value needs. No reason to change this here.
+Both ends set **`wave_timeout_ms`** (currently `800`): if either hears
+nothing at all from the other for this long, it pings and waits the same
+interval again for a reply before declaring the link dead. The flight
+computer needs it to trigger its failsafe, the GUI needs it so the light
+doesn't sit green on a connection that's already gone. Lower it for faster
+failsafe response on a reliable network, raise it if a flaky link causes
+false disconnects. **`max_message_size_bytes`** is left at `hive`'s 1 MiB
+default, far more than a throttle value needs.
 
 PWM tuning constants (`PWM_FREQUENCY_HZ`, `MIN_PULSE_US`, `MAX_PULSE_US`,
-`REFRESH_INTERVAL`) and the motor-to-PWM-channel mapping
-(`MOTOR_CHANNELS`) live as named constants at the top of
-`src/bin/motor_client.rs`.
+`REFRESH_INTERVAL`), the motor-to-PWM-channel mapping (`MOTOR_CHANNELS`),
+and `DEFAULT_LISTEN_ADDR` live as named constants at the top of
+`src/bin/motor_server.rs`.
 
-The GUI sends slider changes with `Handler::set_property_debounced` (see
-`src/hive_gui.rs`, `SEND_DEBOUNCE_MS`, currently 50ms) instead of a plain
-`set_property`, so a drag coalesces down to one network send per 50ms
-(plus one immediate send on the first tick) instead of one per pixel of
-mouse movement.
+The GUI's side is in `src/hive_gui.rs`:
+
+- **`RECONNECT_INTERVAL`** (2s): how often to redial when the flight
+  computer isn't answering. Flat rather than backed off, since this only
+  runs while the Pi is booting.
+- **`CONNECT_TIMEOUT`** (3s): how long one attempt gets before it's
+  cancelled and rebuilt. hive's own connect loop retries internally on a
+  10s timer, slower than we want, so each attempt is capped here rather
+  than left to hive's pacing.
+- **`SEND_DEBOUNCE_MS`** (100ms): slider changes go out with
+  `Handler::set_property_debounced` instead of a plain `set_property`, so a
+  drag coalesces down to one network send per window (plus one immediate
+  send on the first tick) instead of one per pixel of mouse movement.
+
+The GUI also drops anything dragged while disconnected rather than flushing
+it at a fresh link, since the sliders are reset to the flight computer's
+real state the moment one is established.
 
 ## Status / known gaps
 

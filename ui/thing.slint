@@ -6,6 +6,8 @@ export component MainWindow inherits Window {
     min-width: 200px;
     preferred-width: 500px;
     callback prop_changed(string, float);
+    // True while at least one client (the Pi's motor_client) is attached.
+    in property <bool> connected;
     in-out property <float> motor1;
     in-out property <float> motor2;
     in-out property <float> motor3;
@@ -23,6 +25,23 @@ export component MainWindow inherits Window {
         padding:20px;
         width:parent.width;
         alignment:center;
+
+        HorizontalLayout {
+            spacing: 8px;
+            padding-bottom: 12px;
+            alignment: start;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                y: 2px;
+                background: connected ? #3fbf5f : #e04a4a;
+            }
+            Text {
+                text: connected ? "Flight computer connected" : "No flight computer";
+            }
+        }
+
         VerticalLayout{
              HorizontalLayout {
                  min-width: 200px;

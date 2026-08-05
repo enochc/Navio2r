@@ -1,7 +1,7 @@
 use hive::hive::Hive;
 use hive::init_logging;
 use hive::CancellationToken;
-use log::{debug, info, warn, LevelFilter};
+use log::{info, warn, LevelFilter};
 use std::env;
 use std::fs;
 use std::io;
@@ -39,11 +39,18 @@ const MOTOR_CHANNELS: [(&str, u32); 4] = [("m1", 0), ("m2", 1), ("m3", 2), ("m4"
 
 // hive's own liveness check (Peer::wave, driven by wave_timeout_ms below)
 // pings the GUI whenever it's heard nothing for that long and declares the
-// link dead if the ping goes unanswered, updating Handler::is_connected().
-// This just has to poll that and hold idle while it's false. See
-// README.md "Configuration" for how wave_timeout_ms was chosen.
+// link dead if the ping goes unanswered, dropping the peer. This just has
+// to poll the peer count and hold idle while it's zero. See README.md
+// "Configuration" for how wave_timeout_ms was chosen.
 const WAVE_TIMEOUT_MS: u64 = 800;
 const WATCHDOG_TICK: Duration = Duration::from_millis(100);
+
+// The flight computer listens and the GUI dials it, not the other way
+// round. The Pi is the always-on side, so having it hold a listening socket
+// means there is nothing to reconnect: a GUI that starts, stops or restarts
+// just connects when it's ready. 0.0.0.0 rather than a specific interface
+// so this works over ethernet or wifi without knowing which one came up.
+const DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:3000";
 
 struct PwmChannel {
     channel: u32,
@@ -79,7 +86,10 @@ impl PwmChannel {
     }
 
     fn write_attr(&self, attr: &str, value: u64) -> io::Result<()> {
-        fs::write(format!("{}/{}", Self::chan_dir(self.channel), attr), value.to_string())
+        fs::write(
+            format!("{}/{}", Self::chan_dir(self.channel), attr),
+            value.to_string(),
+        )
     }
 
     fn set_pulse_us(&self, pulse_us: u64) -> io::Result<()> {
@@ -93,14 +103,41 @@ fn percent_to_pulse_us(percent: f32) -> u64 {
     MIN_PULSE_US + ((MAX_PULSE_US - MIN_PULSE_US) as f64 * clamped).round() as u64
 }
 
+fn idle_all(targets: &[AtomicU64; 4]) {
+    for target in targets.iter() {
+        target.store(MIN_PULSE_US, Ordering::Relaxed);
+    }
+}
+
+/// Build the listening Hive's config. The motor properties are declared
+/// here rather than left to be auto-created, because this side is now the
+/// server and a server sends its whole property set to each client as it
+/// connects. Declaring them at 0 means a GUI that attaches sees the real
+/// resting state, and sees it as a proper numeric value rather than an
+/// empty property.
+fn hive_config(listen_addr: &str) -> String {
+    let properties: String = MOTOR_CHANNELS
+        .iter()
+        .map(|(name, _)| format!("{} = 0\n", name))
+        .collect();
+    format!(
+        "listen = \"{}\"\nname = \"flight_computer\"\nwave_timeout_ms = {}\n\n[Properties]\n{}",
+        listen_addr, WAVE_TIMEOUT_MS, properties
+    )
+}
+
 #[tokio::main]
 async fn main() {
+    // Info, not Debug: this runs as a boot service and sits idle for long
+    // stretches, so hive's per-message receive-path logging would fill the
+    // journal on a bench Pi. Raise it to Debug by hand when chasing a
+    // property-sync problem (that logging is what exposed the
+    // cross-architecture hash mismatch).
     init_logging(Some(LevelFilter::Info));
 
-    let server_addr = env::args().nth(1).unwrap_or_else(|| {
-        eprintln!("usage: motor_client <gui-host:port>  (e.g. motor_client 192.168.100.106:3000)");
-        std::process::exit(1);
-    });
+    let listen_addr = env::args()
+        .nth(1)
+        .unwrap_or_else(|| DEFAULT_LISTEN_ADDR.to_string());
 
     // Arm every channel at idle before touching the network, so the ESCs
     // start beeping-then-armed rather than sitting unpowered until the
@@ -108,7 +145,8 @@ async fn main() {
     let pwms: Vec<PwmChannel> = MOTOR_CHANNELS
         .iter()
         .map(|&(name, ch)| {
-            PwmChannel::open(ch).unwrap_or_else(|e| panic!("failed to arm pwm{} ({}): {}", ch, name, e))
+            PwmChannel::open(ch)
+                .unwrap_or_else(|e| panic!("failed to arm pwm{} ({}): {}", ch, name, e))
         })
         .collect();
     info!(
@@ -118,7 +156,8 @@ async fn main() {
         PWM_FREQUENCY_HZ
     );
 
-    let targets: Arc<[AtomicU64; 4]> = Arc::new(std::array::from_fn(|_| AtomicU64::new(MIN_PULSE_US)));
+    let targets: Arc<[AtomicU64; 4]> =
+        Arc::new(std::array::from_fn(|_| AtomicU64::new(MIN_PULSE_US)));
 
     let refresh_targets = targets.clone();
     tokio::spawn(async move {
@@ -133,64 +172,78 @@ async fn main() {
         }
     });
 
-    let config = format!(
-        "connect = \"{}\"\nname = \"flight_computer\"\nwave_timeout_ms = {}",
-        server_addr, WAVE_TIMEOUT_MS
-    );
-    let mut client = Hive::new_from_str_unknown(&config);
+    // The motors are already armed and idling at this point, so nothing
+    // below is on the critical path for arming, it only ever adds throttle.
+    // One Hive, built once and never rebuilt: it holds a listening socket,
+    // so a GUI that starts, stops or restarts is just a peer arriving and
+    // leaving. There is no connection for this side to lose and nothing to
+    // retry.
+    let mut hive = Hive::new_from_str_unknown(&hive_config(&listen_addr));
 
     for (i, (name, _channel)) in MOTOR_CHANNELS.iter().enumerate() {
         let targets = targets.clone();
-        client
+        let prop = hive
             .get_mut_property_by_name(name)
-            .unwrap_or_else(|| panic!("motor property {} missing", name))
-            .on_next(move |value| {
-                let numeric = value
-                    .val
-                    .as_float()
-                    .or_else(|| value.val.as_integer().map(|i| i as f64));
-                match numeric {
-                    Some(v) => {
-                        let pulse_us = percent_to_pulse_us(v as f32);
-                        targets[i].store(pulse_us, Ordering::Relaxed);
-                        debug!("{} -> {:.1}% ({}us)", name, v, pulse_us);
-                    }
-                    None => warn!("{} received non-numeric value: {:?}", name, value),
+            .unwrap_or_else(|| panic!("motor property {} missing", name));
+        prop.on_next(move |value| {
+            let numeric = value
+                .val
+                .as_float()
+                .or_else(|| value.val.as_integer().map(|i| i as f64));
+            match numeric {
+                Some(v) => {
+                    let pulse_us = percent_to_pulse_us(v as f32);
+                    targets[i].store(pulse_us, Ordering::Relaxed);
+                    info!("{} -> {:.1}% ({}us)", name, v, pulse_us);
                 }
-            });
+                None => warn!("{} received non-numeric value: {:?}", name, value),
+            }
+        });
     }
 
-    let cancellation_token = CancellationToken::new();
-    let handler = client.go(true, cancellation_token).await;
+    let handler = hive.go(false, CancellationToken::new()).await;
+    info!("listening on {}, watching m1-m4", listen_addr);
 
-    info!("Connected to {}. Watching m1-m4.", server_addr);
-
+    // Failsafe. peer_count, not is_connected: a server sets connected the
+    // moment it binds its listen port, so is_connected is true here with no
+    // GUI in sight and would never report a disconnect.
     let watchdog_targets = targets.clone();
+    let mut watchdog_handler = handler.clone();
     tokio::spawn(async move {
-        let mut was_connected = true;
+        let mut was_connected = false;
         loop {
             tokio::time::sleep(WATCHDOG_TICK).await;
-            let is_connected = handler.is_connected();
-            if !is_connected {
-                if was_connected {
-                    warn!("hive reports disconnected, holding all motors at idle");
-                }
-                for target in watchdog_targets.iter() {
-                    target.store(MIN_PULSE_US, Ordering::Relaxed);
-                }
-            } else if !was_connected {
-                info!("link alive again");
+            let connected = watchdog_handler.peer_count() > 0;
+            if !connected {
+                idle_all(&watchdog_targets);
             }
-            was_connected = is_connected;
+            if connected != was_connected {
+                if connected {
+                    info!("GUI connected");
+                } else {
+                    warn!("GUI disconnected, holding all motors at idle");
+                    // Publish the idle state too, not just apply it. These
+                    // values are what a reconnecting GUI is handed on
+                    // connect, so leaving them at the last commanded
+                    // throttle would show sliders up while the motors are
+                    // actually held at idle.
+                    for (name, _channel) in MOTOR_CHANNELS.iter() {
+                        watchdog_handler
+                            .set_property(name, Some(&0.0f32.into()))
+                            .await;
+                    }
+                }
+                was_connected = connected;
+            }
         }
     });
 
-    tokio::signal::ctrl_c().await.expect("failed to listen for ctrl-c");
+    tokio::signal::ctrl_c()
+        .await
+        .expect("failed to listen for ctrl-c");
 
     info!("Shutting down, returning all motors to idle.");
-    for target in targets.iter() {
-        target.store(MIN_PULSE_US, Ordering::Relaxed);
-    }
+    idle_all(&targets);
     // Give the refresh task a couple of cycles to push the idle value
     // before the process exits and takes it with it.
     tokio::time::sleep(REFRESH_INTERVAL * 3).await;

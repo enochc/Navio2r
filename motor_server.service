@@ -1,0 +1,30 @@
+[Unit]
+Description=HoverRug motor_server (Navio2 PWM output)
+# Only needs the network stack up, not a reachable GUI. motor_server arms
+# the ESCs before it binds anything, and it listens rather than dials, so
+# starting before the laptop exists is the normal case.
+After=network.target
+
+[Service]
+Type=simple
+# Root because the PWM sysfs interface under /sys/class/pwm is root-owned on
+# the Emlid image. Drop this to a less privileged user only if you've set up
+# a udev rule granting that user write access to pwmchip0.
+User=root
+WorkingDirectory=/home/pi/hoverrug/Navio2r
+# Listen address, which is also the built-in default. Spelled out here only
+# to make the port obvious, since the GUI has to dial it.
+ExecStart=/home/pi/hoverrug/Navio2r/target/release/motor_server 0.0.0.0:3000
+
+# The listening socket handles a GUI that is down or restarting on its own,
+# so a restart here only ever means motor_server itself died (a panic, an
+# OOM, a failed PWM export). Come back anyway, but slowly enough to leave
+# the journal readable if the failure is permanent.
+Restart=always
+RestartSec=5
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
