@@ -8,13 +8,19 @@ slint::include_modules!();
 
 // The flight computer holds the listening socket (see motor_server.rs), so
 // this side dials it. An mDNS name rather than an IP because the Pi's DHCP
-// address drifts and `.local` doesn't. Override with argv[1] if mDNS isn't
-// working on your network.
-const DEFAULT_FLIGHT_COMPUTER: &str = "aladdin.local:3000";
+// address drifts and `.local` doesn't. Note the board's hostname is
+// "alladin", two Ls, confirmed off its own shell prompt on 2026-08-11.
+// Older notes spell it "aladdin", which does not resolve. Override with
+// argv[1] if mDNS isn't working on your network.
+const DEFAULT_FLIGHT_COMPUTER: &str = "10.43.1.22:3000";
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    init_logging(Some(LevelFilter::Debug));
+    // Info, not Debug. Debug turns on hive's per-message receive-path
+    // logging, which is what you want when chasing a property-sync problem
+    // (it's how the cross-architecture hash mismatch was found) and pure
+    // noise the rest of the time.
+    init_logging(Some(LevelFilter::Info));
 
     let flight_computer = env::args()
         .nth(1)

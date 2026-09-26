@@ -11,10 +11,15 @@ Type=simple
 # the Emlid image. Drop this to a less privileged user only if you've set up
 # a udev rule granting that user write access to pwmchip0.
 User=root
-WorkingDirectory=/home/pi/hoverrug/Navio2r
-# Listen address, which is also the built-in default. Spelled out here only
-# to make the port obvious, since the GUI has to dial it.
-ExecStart=/home/pi/hoverrug/Navio2r/target/release/motor_server 0.0.0.0:3000
+# No WorkingDirectory on purpose. motor_server only touches absolute paths
+# (/sys/class/pwm), so it doesn't need one, and setting it just adds a
+# second path to keep in sync with wherever the binary actually lives. A
+# stale one fails the unit with status=200/CHDIR before ExecStart even runs.
+#
+# This is the one line to edit for your own layout. The address argument is
+# also the built-in default, spelled out only to make the port obvious,
+# since the GUI has to dial it.
+ExecStart=/home/pi/Navio2/motor_server 0.0.0.0:3000
 
 # The listening socket handles a GUI that is down or restarting on its own,
 # so a restart here only ever means motor_server itself died (a panic, an

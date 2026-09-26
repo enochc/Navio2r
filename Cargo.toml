@@ -6,7 +6,7 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = []
+default = ["gui"]
 # Only the GUI binary needs slint and hive's networking-GUI glue. Keeping
 # this off by default means `motor_server` (built for the Pi) doesn't pull
 # in slint's native rendering backend at all.

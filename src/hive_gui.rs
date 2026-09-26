@@ -35,10 +35,12 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const LINK_POLL: Duration = Duration::from_millis(100);
 
-// Matches motor_server's own setting, so both ends notice a silently dead
-// link (wifi drop, Pi unplugged) rather than only a clean TCP close. The
-// flight computer needs it to trigger its failsafe; this side needs it so
-// the light doesn't sit green on a connection that's already gone.
+// Keep in step with KEEPALIVE in motor_server.rs, both ends were turned off
+// together on 2026-08-11 to cut bench traffic. While it's off, a link that
+// dies silently (wifi drop, Pi brownout) is not detected on either end, so
+// the connection light can sit green on a connection that's already gone.
+// Only a clean TCP close still registers.
+const KEEPALIVE: bool = false;
 const WAVE_TIMEOUT_MS: u64 = 800;
 
 impl MotorsWindow {
@@ -74,18 +76,43 @@ fn set_light(window: &Weak<MainWindow>, connected: bool) {
         .upgrade_in_event_loop(move |win| win.set_connected(connected));
 }
 
+// How many consecutive failed attempts between "still can't reach it"
+// messages. At RECONNECT_INTERVAL that's roughly one line per 30s, enough
+// to see it's still trying without burying everything else.
+const FAILURE_LOG_EVERY: u32 = 15;
+
 async fn connection_loop(
     addr: String,
     window: Weak<MainWindow>,
     mut rx: UnboundedReceiver<(String, f32)>,
 ) {
+    info!("connecting to flight computer at {}", addr);
+    let mut failures: u32 = 0;
     loop {
-        run_session(&addr, &window, &mut rx).await;
+        if run_session(&addr, &window, &mut rx).await {
+            failures = 0;
+        } else {
+            // Say something on the first failure and then occasionally.
+            // Silence here is what made a stale address impossible to tell
+            // apart from a broken build: the GUI just sat there with a red
+            // light and no output at all.
+            if failures % FAILURE_LOG_EVERY == 0 {
+                warn!(
+                    "cannot reach flight computer at {}, retrying every {}s. \
+                     Check the address, that motor_server is running, and that \
+                     both machines are on the same network.",
+                    addr,
+                    RECONNECT_INTERVAL.as_secs()
+                );
+            }
+            failures = failures.saturating_add(1);
+        }
         tokio::time::sleep(RECONNECT_INTERVAL).await;
     }
 }
 
-/// One connection to the flight computer, from dial to disconnect.
+/// One connection to the flight computer, from dial to disconnect. Returns
+/// true if a peer actually attached, false if the attempt never landed.
 ///
 /// A Hive is single-use, `go` consumes it and it has no reconnect of its
 /// own, so each attempt builds a fresh one and cancelling the token on the
@@ -94,11 +121,15 @@ async fn run_session(
     addr: &str,
     window: &Weak<MainWindow>,
     rx: &mut UnboundedReceiver<(String, f32)>,
-) {
-    let config = format!(
-        "connect = \"{}\"\nname = \"gui\"\nwave_timeout_ms = {}",
-        addr, WAVE_TIMEOUT_MS
-    );
+) -> bool {
+    // Omitting wave_timeout_ms entirely is what disables the check, hive
+    // keys off the presence of the key, not its value.
+    let keepalive = if KEEPALIVE {
+        format!("\nwave_timeout_ms = {}", WAVE_TIMEOUT_MS)
+    } else {
+        String::new()
+    };
+    let config = format!("connect = \"{}\"\nname = \"gui\"{}", addr, keepalive);
     let mut hive = Hive::new_from_str_unknown(&config);
 
     // Grab each motor property's change stream before go() consumes the
@@ -150,7 +181,7 @@ async fn run_session(
     while handler.peer_count() == 0 {
         if Instant::now() >= deadline {
             token.cancel();
-            return;
+            return false;
         }
         tokio::time::sleep(LINK_POLL).await;
     }
@@ -183,4 +214,5 @@ async fn run_session(
     warn!("lost connection to flight computer at {}", addr);
     set_light(window, false);
     token.cancel();
+    true
 }

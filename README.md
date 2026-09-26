@@ -48,6 +48,15 @@ change propagates automatically, no manual polling.
 **Test with propellers off until you've verified the failsafe behavior
 described below on your own hardware.**
 
+> **The disconnect failsafe and the link keepalive are both switched off
+> right now** (`FAILSAFE_ON_DISCONNECT` and `KEEPALIVE` in
+> `src/bin/motor_server.rs`, disabled 2026-08-11 for bench work). While they
+> are off, motors hold their last commanded throttle if the GUI goes away,
+> and a link that dies silently isn't noticed at all. Stopping the motors in
+> that state means pulling the battery or stopping the service. Turn both
+> back on before flying. `motor_server` logs a warning at startup and again
+> on every disconnect while they're off.
+
 - **Arming**: `motor_server` arms all 4 PWM channels to a constant idle
   pulse (~1000µs, the "0" end of the slider range) immediately on startup,
   before it binds anything. SimonK ESCs beep and refuse throttle until they
@@ -63,14 +72,21 @@ described below on your own hardware.**
   main reason the connection points this way. With the roles reversed the
   GUI would push its parked slider positions at a freshly booted Pi, and a
   GUI left at 40% would mean motors at 40% with no human input anywhere.
-- **Disconnect failsafe**: if the GUI goes away, whether it exits cleanly or
-  the link dies silently, `motor_server` forces every motor back to the idle
-  pulse and holds it there. It also republishes `m1`-`m4` as 0, so the
-  values a reconnecting GUI is handed match the motors' real state rather
-  than the last commanded throttle. Silent-death detection is `hive`'s own
-  liveness check (`wave_timeout_ms`, see Configuration below).
+- **Disconnect failsafe** (currently disabled, see above): when
+  `FAILSAFE_ON_DISCONNECT` is on and the GUI goes away, `motor_server`
+  forces every motor back to the idle pulse and holds it there. It also
+  republishes `m1`-`m4` as 0, so the values a reconnecting GUI is handed
+  match the motors' real state rather than the last commanded throttle.
+  Detecting a link that dies *silently* rather than closing cleanly needs
+  `KEEPALIVE` on as well, which is why the two belong together: on its own
+  the failsafe only reacts to a clean TCP close.
 - **Shutdown**: Ctrl-C on `motor_server` returns all motors to idle before
-  the process exits.
+  the process exits. This is independent of the failsafe flag, and stopping
+  the systemd service does the same thing.
+- **Not a flight controller**: there is no attitude estimation, no mixing
+  and no stabilization here, four sliders drive four motors open-loop. Even
+  with correct props and thrust, a frame running all four at one throttle
+  will tip rather than hover. This is throttle bring-up only.
 
 ## Building
 
@@ -87,7 +103,7 @@ cargo build --bin motor_server
 
 `motor_server` runs on the Pi at boot (see below). On the laptop, the GUI
 takes the flight computer's address as its only argument, defaulting to
-`aladdin.local:3000`:
+`alladin.local:3000`:
 
 ```bash
 ./target/debug/Navio2r
@@ -112,12 +128,17 @@ sudo ./target/debug/motor_server
 ### Autostart on the Pi
 
 `motor_server.service` runs it at boot so the ESCs are armed and idling
-from power-on. Build a release binary on the Pi first, then check the
-unit's `WorkingDirectory` and `ExecStart` match your checkout:
+from power-on. Build a release binary on the Pi first:
 
 ```bash
 cargo build --release --bin motor_server
 ```
+
+Copy the unit in, then edit its `ExecStart` to the absolute path of the
+binary on that machine. That's the only line that depends on your layout,
+the unit deliberately sets no `WorkingDirectory` (motor_server only touches
+absolute paths, and a stale one fails the unit with `status=200/CHDIR`
+before `ExecStart` even runs):
 
 ```bash
 sudo cp ~/hoverrug/Navio2r/motor_server.service /etc/systemd/system/
@@ -131,10 +152,15 @@ sudo systemctl daemon-reload && sudo systemctl enable --now motor_server
 systemctl status motor_server && journalctl -u motor_server -f
 ```
 
+You want `active (running)` and `enabled`. Note that `daemon-reload` is
+required after *editing* a unit that's already installed, not just after
+copying a new one.
+
 The unit runs as root because `/sys/class/pwm` is root-owned on the Emlid
 image. `Restart=always` is only a backstop for the process actually dying,
 a GUI that's down is just a peer that isn't attached and is not a service
-failure.
+failure. A wrong `ExecStart` path also counts as dying, so a bad path shows
+up as the unit failing and retrying every 5s rather than as a single error.
 
 Before enabling this, check that `arducopter` isn't also set to start on
 boot (`sudo systemctl status arducopter`), it grabs the sensors over SPI
@@ -142,14 +168,16 @@ and the two can't share the bus.
 
 ## Configuration
 
-Both ends set **`wave_timeout_ms`** (currently `800`): if either hears
-nothing at all from the other for this long, it pings and waits the same
-interval again for a reply before declaring the link dead. The flight
-computer needs it to trigger its failsafe, the GUI needs it so the light
-doesn't sit green on a connection that's already gone. Lower it for faster
-failsafe response on a reliable network, raise it if a flaky link causes
-false disconnects. **`max_message_size_bytes`** is left at `hive`'s 1 MiB
-default, far more than a throttle value needs.
+**`wave_timeout_ms`** (`800` when enabled, currently omitted): if either end
+hears nothing at all from the other for this long, it pings and waits the
+same interval again for a reply before declaring the link dead. hive enables
+the check on the *presence* of the key, so disabling it means leaving the
+key out entirely rather than setting it to 0. Both ends gate it behind a
+`KEEPALIVE` constant and both are off right now; flip them together, a
+mismatch just means one end pings and the other never does. Lower the
+timeout for faster failsafe response on a reliable network, raise it if a
+flaky link causes false disconnects. **`max_message_size_bytes`** is left at
+`hive`'s 1 MiB default, far more than a throttle value needs.
 
 PWM tuning constants (`PWM_FREQUENCY_HZ`, `MIN_PULSE_US`, `MAX_PULSE_US`,
 `REFRESH_INTERVAL`), the motor-to-PWM-channel mapping (`MOTOR_CHANNELS`),
